@@ -563,6 +563,9 @@ int machine_boot_c6os(u8 *base, u32 koff, u32 klen,
     g_m.last_pit_tsc = 0;
     mem_tlb_flush();
     dev_init();
+    /* c6os 带 e1000 驱动（C6OS_NET=1 的镜像）；Linux 固件引导时不出这个
+     * PCI 设备，保持原有设备集不变。 */
+    e1000_attach(1);
     return 0;
 }
 

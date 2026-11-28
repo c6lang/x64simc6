@@ -201,6 +201,31 @@ python3 tools/mkc6os.py --kernel ~/rtos-c6/build/x86/iso/stage2.bin -o build/c6o
 c6os 的 `/data` 是一块模拟的 ATA PIO 盘（8MiB FAT16，随固件打包），写操作
 落在客户机 RAM 里，刷新页面即丢。
 
+**c6os 的网络（e1000）**：sim 在 C6FW v2 引导时把一块 Intel 82540EM
+（`8086:100E`，BAR0 = `0xfe000000`）挂到 PCI bus0/dev1/fn0，实现
+CTRL/STATUS/EECD/RAR、RX/TX 描述符环和 ARP 应答（DESIGN §111）。c6os 的
+`port/x86_64/e1000.c` 是纯轮询驱动，正好对得上。网络后端分两条：
+
+- native：e1000 的 IP 帧直接交给 `src/net.c6` 的用户态 NAT（TCP 中继 /
+  UDP / ICMP / DNS），NAT 回包注入 RX 环；
+- wasm：没有 socket，IP 帧按 RFC 1055 编成 SLIP 写进 COM2 的输出环，
+  由 `sim_net_tx` → WebSocket → 宿主 `--netshim` 的 NAT；回包由
+  `sim_net_rx` → `serial2_feed` → e1000 解帧后进 RX 环。c6os 和 Linux
+  guest 因此共用页面上同一个「网络代理」连接。
+
+验收可以用 c6os 的 net 镜像（`ifconfig` / 环回 / 网关 / DNS / 外网 ping）：
+
+```sh
+make -C ~/rtos-c6 x86-alpine-net
+python3 tools/mkc6os.py --kernel ~/rtos-c6/build/x86/iso/stage2.bin -o build/c6os-net.bin
+./build/sim build/c6os-net.bin        # 应看到 net-ping-gw-ok / net-dns-ok / net-ping-ext-ok
+node tests/wasm_c6os_net.js           # wasm + WebSocket 代理全链路
+```
+
+`tests/wasm_c6os_net.js` 会拉起 `tools/ws_slip_proxy.js`，检查
+`net-iface-ok`…`net-ping-ext-ok` 全部标记，并确认代理侧 rx/tx 字节数非零；
+没有 `build/c6os-net.bin` 时自动 SKIP。
+
 在真实终端里跑时模拟器会把终端切到 raw：输入不会显示两遍，`Ctrl-C` 原样
 送给 guest，**`Ctrl-]` 退出**。约 1 分钟出现 `(none) login:`，输入 `root`
 回车进 shell（启动日志里不再有 `PCI: Fatal` / `can't run '/sbin/openrc'`
@@ -355,8 +380,10 @@ python3 tools/make_demo_gif.py --out docs/img/net-demo.gif
 - 浏览器 virtio-net / c6blk 是 MMIO 寄存器桩；真正的网络与文件系统走
   `hostfs` 桥（`fetch()` / Cache Storage / IndexedDB），已由 `browser_e2e` 验证。
 - c6os 固件要求内核整体落在 `0x11000..0xA0000`；`/data` 固定 8MiB FAT16，
-  写不持久化；c6os 暂未带 e1000 驱动，busybox sweep 里网络相关项会失败，
-  全量 300 多个 applet 跑完要几分钟（不是卡死）。
+  写不持久化。c6os 的 e1000 已模拟（native 接 NAT、wasm 接 COM2 SLIP/WS，
+  见 DESIGN §111），`x86-alpine-net` 镜像的 ifconfig/ping/DNS 都能过；但
+  当前 `~/rtos-c6` main 的 busybox 全量 sweep 仍有一处与本模拟器无关的
+  `#PF` 回归（停在 `cp-content` 之后），全量 300 多个 applet 跑完还要几分钟。
 
 ## 性能
 

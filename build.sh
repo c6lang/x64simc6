@@ -27,7 +27,7 @@ C6_PURE=${C6_PURE:-0}
 # 两个 undefined 符号成为 JS import（POC/实验构建；默认关闭保持零 import）。
 JIT=${JIT:-0}
 
-CORE="src/mem.c6 src/dev.c6 src/fpu.c6 src/cpu.c6 src/boot.c6 src/machine.c6 src/host.c6 src/net.c6"
+CORE="src/mem.c6 src/dev.c6 src/fpu.c6 src/cpu.c6 src/boot.c6 src/machine.c6 src/host.c6 src/net.c6 src/e1000.c6"
 
 usage() {
     cat <<'EOF'

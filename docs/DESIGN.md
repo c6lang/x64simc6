@@ -2519,3 +2519,69 @@ int   sim_hostfs_get(const char *name, u8 *dst, u32 cap);
    - `tools/ws_slip_proxy.js` 保留：页面部署在 GitHub Pages、或想用
      `python3 -m http.server` 发页面时仍走它；`--netshim` 模式也保留，
      两者共用 `src/net.c6` 的同一套 NAT。
+
+111. **e1000 网卡模拟：让 c6os 在 native/wasm 里都能上网（本轮新增）**
+   - 背景：c6os（`~/rtos-c6`）的网络驱动只有 `port/x86_64/e1000.c`（Intel
+     82540EM，纯轮询：PCI 0xCF8/0xCFC 找 `8086:100E`，BAR0 MMIO，RX/TX 各
+     16 个 16B 描述符、缓冲 2048B）。模拟器以前只把 virtio-net 当寄存器桩，
+     c6os 的 `net_init()` 打出 `net: 没有 e1000`，`ifconfig`/`ping`/DNS 全部
+     失败；wasm 侧更是没有 SLIP 驱动可用。改 c6os 不如把网卡按真机寄存器
+     语义补齐，于是新增 `src/e1000.c6`。
+   - **只给 c6os 挂设备**：`machine_boot_c6os()` 在 `dev_init()` 之后调
+     `e1000_attach(1)`；`machine_reset()`/Linux 固件引导走 `e1000_init()`，
+     PCI 上看不到 bus0/dev1/fn0，Linux guest 的设备集和以前完全一样。
+   - **PCI**：bus0/dev1/fn0 返回 `8086:100E`（82540EM，rev 0x02，class
+     0x020000）；配置空间按字节通道实现（0xCFC 的 1/2/4 字节读都落到
+     `e1000_pci_r8()`）。BAR0 = `0xfe000000`（`E1000_PA`，128KiB，PCI
+     hole；c6os 的 DMAP 把非 usable RAM 段映成 UC），BAR1 留空。只实现
+     COMMAND 的读写，BAR 写（尺寸探测）忽略——c6os 驱动不探测尺寸。
+   - **MMIO 寄存器**（`e1000_mmio_r/w`，`src/mem.c6` 的六个 `phys_*`
+     入口按 `E1000_PA..+128KiB` 分派）：
+     - CTRL：写 `RST`（bit26）立即复位设备状态并自清；读永远看不到 RST。
+     - STATUS 固定 `0x02`（LU 链路 up），驱动靠它退出 200 万次自旋。
+     - EECD 读 0（自动读完成）；ICR 读 0、写 1 清；IMS/IMC 只维护屏蔽字。
+     - RAR0/RAR1 给 guest MAC `52:55:0a:00:02:0f`（10.0.2.15）。
+     - RCTL/TCTL 原样保存；TCTL.EN 置位时补一次发送处理。
+     - RDBAL/H/LEN/RDH/RDT、TDBAL/H/LEN/TDH/TDT 按描述符环维护；
+       MTA 写吞掉（不做多播过滤）。
+   - **TX/RX 描述符环**：所有地址都是客户机物理地址，直接按 `g_m.ram`
+     索引并做越界检查。
+     - TX：`TDT` 写入（或 `e1000_tick()` 发现 TDH≠TDT）时从 TDH 走到
+       TDT，把描述符缓冲里的以太帧取出来，置 `status |= DD`，推进 TDH。
+       ethertype 0x0800 交给后端；0x0806 由模拟器直接应答 ARP
+       （10.0.2.0/24 内除 10.0.2.15 外的地址都回网关 MAC
+       `52:55:0a:00:02:02`，和 QEMU slirp / c6os 预置的静态表项一致）。
+     - RX：host→guest 的帧先进 32×1600B 的弹性队列，再按
+       `RDH != RDT` 填描述符（写缓冲、length、`status = DD|EOP`、推进
+       RDH）。队列/环满就丢帧，TCP 由重传兜底，和真网卡一致。
+   - **native 后端**：`net.c6` 新增 `net_set_eth_out(1)`；`ip_emit()` 在
+     置位后不再写 COM2 的 SLIP 环，而是 `e1000_input_ip()`（套上网关→
+     guest 的以太头注入 RX）。guest 发出的 IP 帧在 `e1000_eth_in()` 里
+     直接进 `net_input_ip()`，复用原有的 TCP 中继/UDP/ICMP/DNS NAT。
+     `net_reset()` 把它清 0，`dev_init()` 之后 `e1000_attach(1)` 再打开，
+     所以 native 的 Linux SLIP 路径逐字节不变。
+   - **wasm 后端**：沿用页面已有的 WebSocket 网络代理，不新增 JS 接口：
+     - TX：IP 帧按 RFC 1055 编码（0xC0 帧界、0xDB 转义）后
+       `serial2_out_push()` 进 COM2 输出环，页面 `sim_net_tx()` 取走送
+       `ws_slip_proxy.js` / `--serve`。
+     - RX：`sim_net_rx()` → `serial2_feed()` 里先喂
+       `e1000_net_rx_bytes()`（独立的 SLIP 解帧器，0xC0/0xDB 状态机），
+       完整 IP 包再套以太头进 RX 环；字节同时仍进 COM2 的 RX 环，Linux
+       guest 的 ttyS1 SLIP 行为不受影响（e1000 没挂时解帧器直接返回）。
+   - **验收**：
+     - native：`make -C ~/rtos-c6 x86-alpine-net` 的镜像
+       （C6OS_NET=1 + `-DC6OS_ALPINE_NET`）在 `./build/sim build/c6os-net.bin`
+       下依次打出 `net-iface-ok`、`net-ifaddr-ok`、`net-ping-loop-ok`、
+       `net-ping-gw-ok`、`net-dns-ok`、`net-ping-host-ok`、
+       `net-ping-ext-ok`、`net-done`（ifconfig 显示 10.0.2.15/24，
+       网关/DNS/qq.com/8.8.8.8 都通）。
+     - wasm：`node tests/wasm_c6os_net.js` 用同一镜像 + `web/sim.wasm`，
+       经 `tools/ws_slip_proxy.js`（每个连接 spawn `build/sim --netshim`）
+       跑同一串标记；实测约 2.15 亿条 guest 指令、代理 `rx/tx=734/545`
+       字节，全部标记通过。测试在没有 `build/c6os-net.bin` 时 SKIP。
+     - 回归：`./build.sh test`（c6c 直编的 CPU/CPL3/pcache 测试、payload、
+       netshim/serve e2e、wasm smoke）全过；Linux 固件引导的 PCI 枚举和
+       COM2 SLIP 路径没有改设备集。
+   - **限制**：不做中断/MSI/MSI-X（c6os 驱动本来纯轮询，IMS 只保存）、
+     不做校验和卸载/多队列/82574 e1000e 变体；MAC 固定、RX/TX 环固定
+     16 项；多播表只存不过滤；`e1000e` 的寄存器差异未建模。

@@ -1,0 +1,630 @@
+/* e1000.c6 —— Intel 82540EM e1000 网卡模拟
+ *
+ * c6os（~/rtos-c6）的 port/x86_64/e1000.c 是纯轮询驱动：PCI 0xCF8/0xCFC
+ * 找到 8086:100E，读 BAR0（MMIO），RX/TX 各 16 个描述符、缓冲 2048B。
+ * 这里实现驱动真正用到的寄存器与描述符环，并把以太帧接到两条后端：
+ *
+ *   - native：IP 帧交给 src/net.c6 的用户态 NAT（net_input_ip）；
+ *     NAT 的回包经 net_set_eth_out() 改成走 e1000_input_ip()。
+ *   - wasm：浏览器没有 socket，IP 帧按 RFC 1055 SLIP 编码后塞进 COM2 的
+ *     输出环（sim_net_tx 取走 → WebSocket → 宿主 --netshim 的 NAT）；
+ *     宿主回的 SLIP 帧由 sim_net_rx → serial2_feed 喂给 e1000_net_rx_bytes()
+ *     解帧后注入 RX 环。
+ *
+ * 设备只在 machine_boot_c6os() 里挂上（e1000_attach(1)），Linux 固件引导
+ * 时 PCI 上看不到它，避免多出一个没人管的网卡。
+ *
+ * BAR0 固定 0xfe000000（PCI hole，c6os 的 DMAP 1..8GB 窗口用 UC 映射），
+ * 和 QEMU 的 82540EM 一样是 128KiB 寄存器窗口。
+ */
+#include "c6sim.h"
+
+/* ---------------- 寄存器（只列驱动/模型用到的） ---------------- */
+#define E_CTRL    0x0000u
+#define E_STATUS  0x0008u
+#define E_EECD    0x0010u
+#define E_ICR     0x00c0u
+#define E_IMS     0x00d0u
+#define E_IMC     0x00d8u
+#define E_RCTL    0x0100u
+#define E_TCTL    0x0400u
+#define E_TIPG    0x0410u
+#define E_RDBAL   0x2800u
+#define E_RDBAH   0x2804u
+#define E_RDLEN   0x2808u
+#define E_RDH     0x2810u
+#define E_RDT     0x2818u
+#define E_TDBAL   0x3800u
+#define E_TDBAH   0x3804u
+#define E_TDLEN   0x3808u
+#define E_TDH     0x3810u
+#define E_TDT     0x3818u
+#define E_MTA     0x5200u
+#define E_RAR0    0x5400u
+#define E_RAR1    0x5404u
+
+#define E_CTRL_RST  (1u << 26)
+#define E_RCTL_EN   (1u << 1)
+#define E_TCTL_EN   (1u << 1)
+
+/* 驱动轮询认的位：RX status DD(0x01)|EOP(0x02)，TX status DD(0x01) */
+#define E_RX_DD     0x01u
+#define E_RX_EOP    0x02u
+#define E_TX_DD     0x01u
+
+#define E_RING_ENTRIES  16u       /* 驱动固定 16 个描述符 */
+#define E_ENTRY_SIZE    16u
+#define E_FRAME_MAX     1600u     /* MTU 1500 + 以太头，和 NAT 的段缓冲一致 */
+#define E_RXQ_N         32u       /* 发包和收包之间的弹性队列 */
+
+/* 和 QEMU -nic user 的地址保持一致（c6os 的 net_init 也是这一套）：
+ *   guest 10.0.2.15   网关 10.0.2.2   DNS 10.0.2.3
+ * 网关/DNS 共用 52:55:0a:00:02:02，和 c6os 里预置的静态 ARP 表项一致。 */
+#define E_GUEST_IP  0x0a00020fu
+#define E_PEER_IP   0x0a000202u
+#define E_DNS_IP    0x0a000203u
+#define E_GUEST_MAC0 0x000a5552u      /* 52 55 0a 00 */
+#define E_GUEST_MAC1 0x00000f02u      /* 02 0f */
+
+static u32 g_e_on;                             /* 1 = PCI 上挂着 e1000 */
+static u32 g_e_reg[E1000_WIN_SIZE / 4u];       /* MMIO 寄存器平面 */
+static u32 g_e_cmd;                            /* PCI COMMAND */
+
+/* 待发给 guest 的帧（host -> guest）。wasm 里没有 socket，帧来自 SLIP；
+ * native 里来自 net.c6 的 NAT。用平坦数组，c6 wasm 后端对二维数组下标
+ * 的代码生成有已知问题（见 c6sim.h 的说明）。 */
+static u8 g_e_rxq[E_RXQ_N * E_FRAME_MAX];
+static u32 g_e_rxq_len[E_RXQ_N];
+static u32 g_e_rxq_head;
+static u32 g_e_rxq_tail;
+
+/* guest -> host 的临时帧缓冲（一次只处理一个描述符） */
+static u8 g_e_txbuf[E_FRAME_MAX];
+
+#if defined(C6_WASM)
+/* 从 COM2 字节流里解 SLIP 帧的跨调用状态（复位要清掉半帧） */
+static u32 g_e_slip_len;
+static u32 g_e_slip_esc;
+#endif
+
+/* ---------------- 简单的 guest 物理内存访问 ----------------
+ * 描述符里的地址都是客户机物理地址，c6os 的 port_phys_alloc() 只从
+ * 128MiB RAM 里分配，所以下面按 g_m.ram 直接索引；越界一律丢弃。 */
+static u32 e_ram_r8(u32 pa)
+{
+    if (pa >= RAM_SIZE) return 0xffu;
+    return (u32)g_m.ram[pa];
+}
+
+static u32 e_ram_r16(u32 pa)
+{
+    if (pa >= RAM_SIZE || (pa + 1u) >= RAM_SIZE) return 0xffffu;
+    return (u32)g_m.ram[pa] | ((u32)g_m.ram[pa + 1u] << 8);
+}
+
+static u32 e_ram_r32(u32 pa)
+{
+    if (pa >= RAM_SIZE || (pa + 3u) >= RAM_SIZE) return 0xffffffffu;
+    return (u32)g_m.ram[pa] | ((u32)g_m.ram[pa + 1u] << 8) |
+           ((u32)g_m.ram[pa + 2u] << 16) | ((u32)g_m.ram[pa + 3u] << 24);
+}
+
+static void e_ram_w8(u32 pa, u32 v)
+{
+    if (pa >= RAM_SIZE) return;
+    g_m.ram[pa] = (u8)(v & 0xffu);
+}
+
+static void e_ram_w16(u32 pa, u32 v)
+{
+    if (pa >= RAM_SIZE || (pa + 1u) >= RAM_SIZE) return;
+    g_m.ram[pa] = (u8)(v & 0xffu);
+    g_m.ram[pa + 1u] = (u8)((v >> 8) & 0xffu);
+}
+
+static void e_ram_w32(u32 pa, u32 v)
+{
+    if (pa >= RAM_SIZE || (pa + 3u) >= RAM_SIZE) return;
+    g_m.ram[pa] = (u8)(v & 0xffu);
+    g_m.ram[pa + 1u] = (u8)((v >> 8) & 0xffu);
+    g_m.ram[pa + 2u] = (u8)((v >> 16) & 0xffu);
+    g_m.ram[pa + 3u] = (u8)((v >> 24) & 0xffu);
+}
+
+/* 客户机的 MAC（驱动从 RAR0/RAR1 读出来设置网卡地址） */
+static void e_guest_mac(u8 *out)
+{
+    u32 lo = g_e_reg[E_RAR0 >> 2];
+    u32 hi = g_e_reg[E_RAR1 >> 2];
+
+    out[0] = (u8)(lo & 0xffu);
+    out[1] = (u8)((lo >> 8) & 0xffu);
+    out[2] = (u8)((lo >> 16) & 0xffu);
+    out[3] = (u8)((lo >> 24) & 0xffu);
+    out[4] = (u8)(hi & 0xffu);
+    out[5] = (u8)((hi >> 8) & 0xffu);
+}
+
+/* ---------------- RX 环 ---------------- */
+
+static void e1000_rx_fill(void);
+
+static void e1000_rx_enqueue(const u8 *f, u32 len)
+{
+    u32 slot = 0;
+    u32 i = 0;
+
+    if (g_e_on == 0u || len == 0u || len > E_FRAME_MAX) return;
+    if ((g_e_rxq_head - g_e_rxq_tail) >= E_RXQ_N) return;   /* 队列满：丢帧 */
+    slot = g_e_rxq_head & (E_RXQ_N - 1u);
+    for (i = 0; i < len; i++)
+        g_e_rxq[slot * E_FRAME_MAX + i] = f[i];
+    g_e_rxq_len[slot] = len;
+    g_e_rxq_head = g_e_rxq_head + 1u;
+    e1000_rx_fill();
+}
+
+static void e1000_rx_fill(void)
+{
+    u32 base = 0;
+    u32 rlen = 0;
+    u32 n = 0;
+    u32 head = 0;
+    u32 tail = 0;
+
+    if (g_e_on == 0u) return;
+    if ((g_e_reg[E_RCTL >> 2] & E_RCTL_EN) == 0u) return;
+    rlen = g_e_reg[E_RDLEN >> 2];
+    if (rlen < E_ENTRY_SIZE || rlen > 0x10000u) return;
+    n = rlen / E_ENTRY_SIZE;
+    if (n == 0u || n > 256u) return;
+    base = g_e_reg[E_RDBAL >> 2] & 0xfffffff0u;
+    head = g_e_reg[E_RDH >> 2] % n;
+    tail = g_e_reg[E_RDT >> 2] % n;
+
+    while (head != tail && g_e_rxq_tail != g_e_rxq_head) {
+        u32 slot = g_e_rxq_tail & (E_RXQ_N - 1u);
+        u32 flen = g_e_rxq_len[slot];
+        u32 d = base + head * E_ENTRY_SIZE;
+        u32 lo = e_ram_r32(d);
+        u32 hi = e_ram_r32(d + 4u);
+        u32 cap = e_ram_r16(d + 8u);
+        u32 i = 0;
+
+        /* 描述符地址必须落在客户机 RAM 里，长度必须装得下整帧 */
+        if (hi == 0u && lo < RAM_SIZE && cap >= flen) {
+            for (i = 0; i < flen; i++)
+                e_ram_w8(lo + i, (u32)g_e_rxq[slot * E_FRAME_MAX + i]);
+            e_ram_w16(d + 8u, flen);
+            e_ram_w16(d + 10u, 0u);                 /* csum */
+            e_ram_w8(d + 12u, E_RX_DD | E_RX_EOP);  /* status */
+            e_ram_w8(d + 13u, 0u);                  /* errors */
+            e_ram_w16(d + 14u, 0u);                 /* special */
+        }
+        g_e_rxq_tail = g_e_rxq_tail + 1u;
+        head = (head + 1u) % n;
+        g_e_reg[E_RDH >> 2] = head;
+    }
+}
+
+/* host -> guest：把 IP 包套上以太头（目的 = 客户机 MAC，源 = 网关 MAC）
+ * 放进 RX 队列。native 的 net.c6 和 wasm 的 SLIP 解帧都走这里。 */
+void e1000_input_ip(const u8 *pkt, u32 len)
+{
+    u8 f[E_FRAME_MAX] = {0};
+    u32 i = 0;
+
+    if (g_e_on == 0u || pkt == 0 || len == 0u) return;
+    if ((len + 14u) > E_FRAME_MAX) return;
+    e_guest_mac(&f[0]);
+    f[6] = 0x52u;                             /* 网关 MAC：52:55:0a:00:02:02 */
+    f[7] = 0x55u;
+    f[8] = 0x0au;
+    f[9] = 0x00u;
+    f[10] = 0x02u;
+    f[11] = 0x02u;
+    f[12] = 0x08u;
+    f[13] = 0x00u;
+    for (i = 0; i < len; i++) f[14u + i] = pkt[i];
+    e1000_rx_enqueue(&f[0], len + 14u);
+}
+
+/* ---------------- ARP ---------------- */
+
+static u32 e_be16(const u8 *p)
+{
+    return ((u32)p[0] << 8) | (u32)p[1];
+}
+
+static u32 e_be32(const u8 *p)
+{
+    return ((u32)p[0] << 24) | ((u32)p[1] << 16) |
+           ((u32)p[2] << 8) | (u32)p[3];
+}
+
+static void e_wr16(u8 *p, u32 v)
+{
+    p[0] = (u8)((v >> 8) & 0xffu);
+    p[1] = (u8)(v & 0xffu);
+}
+
+static void e_wr32(u8 *p, u32 v)
+{
+    p[0] = (u8)((v >> 24) & 0xffu);
+    p[1] = (u8)((v >> 16) & 0xffu);
+    p[2] = (u8)((v >> 8) & 0xffu);
+    p[3] = (u8)(v & 0xffu);
+}
+
+/* ARP request 的应答：10.0.2.0/24 里除 guest 自己以外的地址都回网关 MAC，
+ * 和 QEMU slirp 的行为一致（c6os 启动时也预置了静态表项，这里是兜底）。 */
+static void e1000_arp_input(const u8 *f, u32 len)
+{
+    u8 r[64] = {0};
+    u32 htype = 0;
+    u32 ptype = 0;
+    u32 op = 0;
+    u32 spa = 0;
+    u32 tpa = 0;
+    u32 i = 0;
+
+    if (len < 42u) return;
+    htype = e_be16(f + 14u);
+    ptype = e_be16(f + 16u);
+    op = e_be16(f + 20u);
+    if (htype != 1u || ptype != 0x0800u || op != 1u) return;
+    spa = e_be32(f + 28u);
+    tpa = e_be32(f + 38u);
+    if ((tpa & 0xffffff00u) != 0x0a000200u) return;
+    if (tpa == E_GUEST_IP) return;
+
+    for (i = 0; i < 6u; i++) r[i] = f[6u + i];       /* 目的 = 请求方 MAC */
+    r[6] = 0x52u;
+    r[7] = 0x55u;
+    r[8] = 0x0au;
+    r[9] = 0x00u;
+    r[10] = 0x02u;
+    r[11] = 0x02u;
+    r[12] = 0x08u;                                   /* ethertype ARP */
+    r[13] = 0x06u;
+    e_wr16(&r[14], 1u);                              /* htype */
+    e_wr16(&r[16], 0x0800u);                         /* ptype */
+    r[18] = 6u;                                      /* hlen */
+    r[19] = 4u;                                      /* plen */
+    e_wr16(&r[20], 2u);                              /* op = reply */
+    for (i = 0; i < 6u; i++) r[22u + i] = r[6u + i]; /* sha = 网关 MAC */
+    e_wr32(&r[28], tpa);                             /* spa = 被问的地址 */
+    for (i = 0; i < 6u; i++) r[32u + i] = f[22u + i];/* tha = 请求方 MAC */
+    e_wr32(&r[38], spa);                             /* tpa = 请求方地址 */
+    e1000_rx_enqueue(&r[0], 42u);
+}
+
+/* ---------------- 发送（guest -> host） ---------------- */
+
+#if defined(C6_WASM)
+/* wasm：没有 socket，IP 包按 RFC 1055 编成 SLIP 帧写进 COM2 输出环，
+ * 由页面的 sim_net_tx() 取走送 WebSocket，宿主 --netshim 解析成 IP。 */
+static void e1000_slip_send(const u8 *pkt, u32 len)
+{
+    u8 f[E_FRAME_MAX + 8u] = {0};
+    u32 n = 0;
+    u32 i = 0;
+
+    if (len + 8u > E_FRAME_MAX + 8u) return;
+    f[n] = 0xc0u;
+    n = 1u;
+    for (i = 0; i < len; i++) {
+        u8 b = pkt[i];
+        if (b == 0xc0u) {
+            f[n] = 0xdbu;
+            f[n + 1u] = 0xdcu;
+            n = n + 2u;
+        } else if (b == 0xdbu) {
+            f[n] = 0xdbu;
+            f[n + 1u] = 0xddu;
+            n = n + 2u;
+        } else {
+            f[n] = b;
+            n = n + 1u;
+        }
+    }
+    f[n] = 0xc0u;
+    n = n + 1u;
+    serial2_out_push(&f[0], n);
+}
+#endif
+
+static void e1000_eth_in(const u8 *f, u32 len)
+{
+    u32 et = 0;
+
+    if (len < 14u) return;
+    et = ((u32)f[12] << 8) | (u32)f[13];
+    if (et == 0x0806u) {
+        e1000_arp_input(f, len);
+        return;
+    }
+    if (et != 0x0800u) return;
+    if (len <= 14u) return;
+#if defined(C6_WASM)
+    e1000_slip_send(f + 14u, len - 14u);
+#else
+    net_input_ip(f + 14u, len - 14u);
+#endif
+}
+
+static void e1000_tx_process(void)
+{
+    u32 base = 0;
+    u32 tlen = 0;
+    u32 n = 0;
+    u32 head = 0;
+    u32 tail = 0;
+
+    if (g_e_on == 0u) return;
+    if ((g_e_reg[E_TCTL >> 2] & E_TCTL_EN) == 0u) return;
+    tlen = g_e_reg[E_TDLEN >> 2];
+    if (tlen < E_ENTRY_SIZE || tlen > 0x10000u) return;
+    n = tlen / E_ENTRY_SIZE;
+    if (n == 0u || n > 256u) return;
+    base = g_e_reg[E_TDBAL >> 2] & 0xfffffff0u;
+    head = g_e_reg[E_TDH >> 2] % n;
+    tail = g_e_reg[E_TDT >> 2] % n;
+
+    while (head != tail) {
+        u32 d = base + head * E_ENTRY_SIZE;
+        u32 lo = e_ram_r32(d);
+        u32 hi = e_ram_r32(d + 4u);
+        u32 dl = e_ram_r16(d + 8u);
+        u32 i = 0;
+
+        if (hi == 0u && lo < RAM_SIZE && dl > 0u && dl <= E_FRAME_MAX &&
+            (lo + dl) <= RAM_SIZE) {
+            for (i = 0; i < dl; i++)
+                g_e_txbuf[i] = (u8)e_ram_r8(lo + i);
+            e1000_eth_in(&g_e_txbuf[0], dl);
+        }
+        /* RS 位置 DD：驱动等这个位表示槽位可复用 */
+        e_ram_w8(d + 12u, e_ram_r8(d + 12u) | E_TX_DD);
+        head = (head + 1u) % n;
+        g_e_reg[E_TDH >> 2] = head;
+    }
+}
+
+/* ---------------- 设备复位 / 挂载 ---------------- */
+
+static void e1000_reset_state(void)
+{
+    u32 i = 0;
+
+    for (i = 0; i < (E1000_WIN_SIZE / 4u); i++) g_e_reg[i] = 0;
+    g_e_reg[E_RAR0 >> 2] = E_GUEST_MAC0;
+    g_e_reg[E_RAR1 >> 2] = E_GUEST_MAC1;
+    g_e_reg[E_TIPG >> 2] = 10u | (8u << 10) | (6u << 20);
+    g_e_rxq_head = 0;
+    g_e_rxq_tail = 0;
+    for (i = 0; i < E_RXQ_N; i++) g_e_rxq_len[i] = 0;
+#if defined(C6_WASM)
+    g_e_slip_len = 0;
+    g_e_slip_esc = 0;
+#endif
+    g_e_cmd = 0;
+}
+
+/* dev_init() / machine_reset() 调用：设备默认不存在 */
+void e1000_init(void)
+{
+    g_e_on = 0;
+    e1000_reset_state();
+#if !defined(C6_WASM)
+    net_set_eth_out(0);
+#endif
+}
+
+/* machine_boot_c6os() 调用：把设备挂到 PCI bus0/dev1/fn0 */
+void e1000_attach(int on)
+{
+    e1000_reset_state();
+    g_e_on = (on != 0) ? 1u : 0u;
+#if !defined(C6_WASM)
+    net_set_eth_out(on);
+#endif
+}
+
+int e1000_present(void)
+{
+    return (g_e_on != 0u) ? 1 : 0;
+}
+
+/* ---------------- PCI 配置空间（0xCF8/0xCFC 的字节通道） ---------------- */
+
+int e1000_pci_hit(u32 bus, u32 dev, u32 fn)
+{
+    if (g_e_on == 0u) return 0;
+    return (bus == 0u && dev == 1u && fn == 0u) ? 1 : 0;
+}
+
+u8 e1000_pci_r8(u32 off)
+{
+    u32 bar = E1000_PA;
+
+    switch (off) {
+    case 0x00: return 0x86;              /* vendor 8086 */
+    case 0x01: return 0x80;              /* 0x8086 小端 */
+    case 0x02: return 0x0e;              /* device 82540EM (0x100E) */
+    case 0x03: return 0x10;
+    case 0x04: return (u8)(g_e_cmd & 0xffu);
+    case 0x05: return (u8)((g_e_cmd >> 8) & 0xffu);
+    case 0x06: return 0x00;              /* status：无 capability 链 */
+    case 0x07: return 0x00;
+    case 0x08: return 0x02;              /* revision */
+    case 0x09: return 0x00;              /* prog-if */
+    case 0x0a: return 0x00;              /* subclass：ethernet */
+    case 0x0b: return 0x02;              /* base class：network */
+    case 0x0e: return 0x00;              /* header type：普通设备 */
+    case 0x10: return (u8)(bar & 0xffu);
+    case 0x11: return (u8)((bar >> 8) & 0xffu);
+    case 0x12: return (u8)((bar >> 16) & 0xffu);
+    case 0x13: return (u8)((bar >> 24) & 0xffu);
+    case 0x34: return 0x00;              /* capability pointer */
+    case 0x3c: return 0x0b;              /* interrupt line（轮询驱动不用） */
+    case 0x3d: return 0x01;              /* interrupt pin INTA */
+    default: return 0x00;
+    }
+}
+
+void e1000_pci_w8(u32 off, u8 v)
+{
+    if (off == 0x04u) {
+        g_e_cmd = (g_e_cmd & 0xffffff00u) | (u32)v;
+        return;
+    }
+    if (off == 0x05u) {
+        g_e_cmd = (g_e_cmd & 0xffff00ffu) | ((u32)v << 8);
+        return;
+    }
+    /* BAR 固定，写 0xffffffff 做尺寸探测也不改（c6os 驱动不探测） */
+    (void)v;
+}
+
+/* ---------------- MMIO ---------------- */
+
+u32 e1000_mmio_r(u64 addr, u32 size)
+{
+    u32 off = (u32)(addr - E1000_PA);
+    u32 r = 0;
+    u32 v = 0;
+
+    if (g_e_on == 0u || off >= E1000_WIN_SIZE) return 0xffffffffu;
+    r = off >> 2;
+    if (off == E_CTRL) {
+        v = g_e_reg[r] & (0xffffffffu ^ E_CTRL_RST);
+    } else if (off == E_STATUS) {
+        v = 0x02u;                       /* LU：链路 up（驱动靠这个退出自旋） */
+    } else if (off == E_EECD) {
+        v = 0u;                          /* 自动读完成 */
+    } else if (off == E_ICR) {
+        v = 0u;
+    } else {
+        v = g_e_reg[r];
+    }
+    if (size == 1u) return (v >> ((off & 3u) * 8u)) & 0xffu;
+    if (size == 2u) return (v >> ((off & 3u) * 8u)) & 0xffffu;
+    return v;
+}
+
+void e1000_mmio_w(u64 addr, u32 size, u64 val)
+{
+    u32 off = (u32)(addr - E1000_PA);
+    u32 v = (u32)val;
+    u32 byte = off & 3u;
+
+    if (g_e_on == 0u || off >= E1000_WIN_SIZE) return;
+    /* 1/2 字节写按字节通道并进原寄存器（c6os 只用 32 位写，这里补齐语义） */
+    if (size == 1u) {
+        u32 sh = byte * 8u;
+        v = (g_e_reg[off >> 2] & (0xffffffffu ^ (0xffu << sh))) |
+            ((v & 0xffu) << sh);
+    } else if (size == 2u) {
+        u32 sh = byte * 8u;
+        v = (g_e_reg[off >> 2] & (0xffffffffu ^ (0xffffu << sh))) |
+            ((v & 0xffffu) << sh);
+    }
+
+    if (off == E_CTRL) {
+        if ((v & E_CTRL_RST) != 0u) {
+            e1000_reset_state();         /* CTRL.RST 自清 */
+            return;
+        }
+        g_e_reg[E_CTRL >> 2] = v & (0xffffffffu ^ E_CTRL_RST);
+        return;
+    }
+    if (off == E_IMC) {
+        g_e_reg[E_IMS >> 2] = g_e_reg[E_IMS >> 2] & (0xffffffffu ^ v);
+        return;
+    }
+    if (off == E_IMS) {
+        g_e_reg[E_IMS >> 2] = g_e_reg[E_IMS >> 2] | v;
+        return;
+    }
+    if (off == E_ICR) return;             /* 写 1 清中断，轮询驱动不用 */
+    if (off == E_TDT) {
+        g_e_reg[E_TDT >> 2] = v;
+        e1000_tx_process();
+        return;
+    }
+    if (off == E_RDT) {
+        g_e_reg[E_RDT >> 2] = v;
+        e1000_rx_fill();
+        return;
+    }
+    if (off == E_TCTL) {
+        g_e_reg[E_TCTL >> 2] = v;
+        if ((v & E_TCTL_EN) != 0u) e1000_tx_process();
+        return;
+    }
+    if (off >= E_MTA && off < (E_MTA + 512u)) {
+        g_e_reg[off >> 2] = v;           /* 多播表：存着，不参与过滤 */
+        return;
+    }
+    g_e_reg[off >> 2] = v;
+}
+
+/* ---------------- wasm：SIM 网络字节流里的 SLIP 解帧 ---------------- */
+
+#if defined(C6_WASM)
+static u8 g_e_slip[E_FRAME_MAX];
+
+void e1000_net_rx_bytes(const u8 *buf, u32 n)
+{
+    u32 i = 0;
+
+    if (g_e_on == 0u || buf == 0) return;
+    for (i = 0; i < n; i++) {
+        u32 b = (u32)buf[i];
+        if (b == 0xc0u) {
+            if (g_e_slip_len >= 20u && (g_e_slip[0] >> 4) == 4u)
+                e1000_input_ip(&g_e_slip[0], g_e_slip_len);
+            g_e_slip_len = 0;
+            g_e_slip_esc = 0;
+            continue;
+        }
+        if (b == 0xdbu) {
+            g_e_slip_esc = 1;
+            continue;
+        }
+        if (g_e_slip_esc != 0u) {
+            g_e_slip_esc = 0;
+            if (b == 0xdcu) b = 0xc0u;
+            else if (b == 0xddu) b = 0xdbu;
+            else {
+                g_e_slip_len = 0;
+                continue;
+            }
+        }
+        if (g_e_slip_len < E_FRAME_MAX) {
+            g_e_slip[g_e_slip_len] = (u8)b;
+            g_e_slip_len = g_e_slip_len + 1u;
+        } else {
+            g_e_slip_len = 0;
+        }
+    }
+}
+#else
+void e1000_net_rx_bytes(const u8 *buf, u32 n)
+{
+    (void)buf;
+    (void)n;
+}
+#endif
+
+/* dev_tick() 调用：把队列里已有的帧填进 RX 描述符。
+ * TDH != TDT 时也顺手补一次发送处理（TCTL 晚于 TDT 打开的情况）。 */
+void e1000_tick(void)
+{
+    if (g_e_on == 0u) return;
+    if ((g_e_reg[E_TCTL >> 2] & E_TCTL_EN) != 0u &&
+        g_e_reg[E_TDH >> 2] != g_e_reg[E_TDT >> 2])
+        e1000_tx_process();
+    e1000_rx_fill();
+}

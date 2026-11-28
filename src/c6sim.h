@@ -47,6 +47,11 @@ int printf(const char *fmt, ...);
 #define LAPIC_PA        0xfee00000u
 #define VIRTIO_NET_PA  0xfeb00000u
 #define C6BLK_PA       0xfeb01000u
+/* e1000（Intel 82540EM）：c6os 的 x86 e1000 驱动用 BAR0 的 128KiB MMIO
+ * 窗口访问寄存器；c6os 的 DMAP 覆盖 1..8GB，0xfe000000 落在 PCI hole 的
+ * UC 映射段里。只有 machine_boot_c6os() 才在 PCI 上挂这个设备。 */
+#define E1000_PA       0xfe000000u
+#define E1000_WIN_SIZE 0x00020000u
 /* c6os 的 /data：ATA PIO 主盘，8MiB FAT 镜像放在客户机 RAM 顶部（C6FW
  * v2 的 data 槽）。e820 的 usable 上界也在 ATA_DATA_PA 之前，c6os 的
  * 页分配器不会踩到盘上的数据。 */
@@ -383,7 +388,25 @@ void pic_raise(struct Machine *m, u8 irq);
 int serial2_space(void);
 int serial2_feed(const u8 *buf, u32 n);
 int serial2_out_take(u8 *dst, int cap);
+int serial2_out_push(const u8 *buf, u32 n);
 void rtc_set_epoch(u64 t);
+
+/* e1000.c6：Intel 82540EM（c6os 的网卡；native 接 net.c6 NAT，wasm 接 COM2
+ * SLIP <-> WebSocket）。attach 只由 machine_boot_c6os() 调。 */
+void e1000_init(void);
+void e1000_attach(int on);
+int e1000_present(void);
+int e1000_pci_hit(u32 bus, u32 dev, u32 fn);
+u8 e1000_pci_r8(u32 off);
+void e1000_pci_w8(u32 off, u8 v);
+u32 e1000_mmio_r(u64 addr, u32 size);
+void e1000_mmio_w(u64 addr, u32 size, u64 val);
+void e1000_tick(void);
+void e1000_input_ip(const u8 *pkt, u32 len);
+void e1000_net_rx_bytes(const u8 *buf, u32 n);
+#if !defined(C6_WASM)
+void net_set_eth_out(int on);
+#endif
 
 /* net.c6：用户态 SLIP 网关（native） */
 #if !defined(C6_WASM)

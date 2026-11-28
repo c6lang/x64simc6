@@ -24,6 +24,16 @@ int g_net_shim = 0;
 static u32 g_nt_n = 0;
 #define NT_ON (g_ntrace && g_nt_n < 800u)
 
+/* c6os 的 e1000 后端：net_set_eth_out(1) 之后，NAT 的回包不再写 COM2 的
+ * SLIP 环，而是套上以太头注入 e1000 的 RX 描述符环（见 e1000.c6）。
+ * Linux guest 走 SLIP，始终保持 0。 */
+static u32 g_net_eth_out = 0;
+
+void net_set_eth_out(int on)
+{
+    g_net_eth_out = (on != 0) ? 1u : 0u;
+}
+
 /* ---------------- 常量 ---------------- */
 
 #define NET_MAX_CONN   16
@@ -664,7 +674,10 @@ static void ip_emit(u32 src, u32 dst, u32 proto, u32 frag,
     n_wr32(p, 16, dst);
     n_wr16(p, 10, n_ck_done(n_ck_buf(0, p, 20)));
     for (i = 0; i < plen; i++) p[20 + i] = pay[i];
-    slip_tx(p, total);
+    if (g_net_eth_out != 0u)
+        e1000_input_ip(p, total);   /* c6os：走 e1000 的 RX 环 */
+    else
+        slip_tx(p, total);          /* Linux guest：走 ttyS1 SLIP */
     g_ns.venet_tx = g_ns.venet_tx + 1;
 }
 
@@ -1997,6 +2010,7 @@ void net_reset(void)
     g_ns.ip_id = 1;
     g_ns.isn = 0x5a5a0000u;
     g_ns.inited = 1;
+    g_net_eth_out = 0;          /* e1000_attach(1) 会再打开 */
     net_load_dns();
 }
 
