@@ -375,7 +375,19 @@
 - [x] 页面「本地固件」文件选择（`#fwfile`，不上传）；`browser_e2e`
       覆盖选 .bin（有 `build/c6os.bin` 时还测 c6os 引导）
 - [x] 文档：DESIGN §108/§109、README「c6os + Alpine」
-- [ ] 后续（未做）：c6os 的 e1000 网卡、`/data` 持久化（现在写客户机 RAM）、
+- [x] e1000 网卡模拟（`src/e1000.c6`）：PCI bus0/dev1/fn0 的 8086:100E、
+      128KiB MMIO BAR0 @0xfe000000、CTRL/STATUS/EECD/RAR/中断屏蔽、
+      16 项 RX/TX 描述符环、ARP 应答；只在 `machine_boot_c6os()` 挂载
+- [x] 网络后端：native 的 IP 帧进 `net.c6` NAT（回包由
+      `net_set_eth_out(1)` 改注入 e1000 RX 环）；wasm 编码成 COM2 SLIP，
+      走 `sim_net_rx/tx` ↔ WebSocket ↔ `--netshim`，和 Linux guest 共用
+      页面的网络代理
+- [x] 验证：native `x86-alpine-net` 镜像的 ifconfig / ping 环回 / ping
+      网关 / DNS / 外网 ping 全过；`tests/wasm_c6os_net.js` 在 wasm 里
+      走完整 WebSocket 链路同样全绿（代理 rx/tx 非零）
+- [x] 文档：DESIGN §111、README「c6os + Alpine」
+- [ ] 后续（未做）：e1000 中断（现在纯轮询，c6os 驱动本来就不用）、
+      MSI-X / 82574 等 e1000e 变体、`/data` 持久化（现在写客户机 RAM）、
       busybox sweep 全量跑完的加速
 
 ## build/sim --serve（去掉 Node 网关）
