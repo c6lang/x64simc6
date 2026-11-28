@@ -66,12 +66,29 @@ jobs:
           ls -lh /tmp/rel/dist/sim.wasm /tmp/rel/fw/firmware.bin
 
       - name: 组装站点
+        env:
+          # c6os 镜像不在 GitHub runner 上构建；release 的 firmware.tar.gz
+          # 里带了就用，否则从深圳服务器取（同一份文件也由 /fw/ 对外）。
+          C6OS_FW_BASE: https://wss.ersunfu.cn/fw
         run: |
           mkdir -p _site
           cp -r web/. _site/
-          rm -f _site/firmware.bin _site/sim.wasm
+          # web/ 里的 firmware.bin / c6os*.bin 是本地构建用的符号链接，
+          # 不能原样进 Pages 产物。
+          rm -f _site/firmware.bin _site/sim.wasm _site/c6os.bin _site/c6os-sh.bin
           cp /tmp/rel/dist/sim.wasm _site/sim.wasm
           cp /tmp/rel/fw/firmware.bin _site/firmware.bin
+          for f in c6os.bin c6os-sh.bin; do
+            if [ -f "/tmp/rel/fw/$f" ]; then
+              cp "/tmp/rel/fw/$f" "_site/$f"
+              echo "c6os: $f 来自 release"
+            elif curl -fsSL --retry 2 --max-time 240 "$C6OS_FW_BASE/$f" -o "_site/$f"; then
+              echo "c6os: $f 来自 $C6OS_FW_BASE"
+            else
+              rm -f "_site/$f"
+              echo "::warning::缺少 $f：Pages 上该固件选项会 404"
+            fi
+          done
           ls -lh _site
 
       - uses: actions/configure-pages@v5

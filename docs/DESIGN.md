@@ -2585,3 +2585,57 @@ int   sim_hostfs_get(const char *name, u8 *dst, u32 cap);
    - **限制**：不做中断/MSI/MSI-X（c6os 驱动本来纯轮询，IMS 只保存）、
      不做校验和卸载/多队列/82574 e1000e 变体；MAC 固定、RX/TX 环固定
      16 项；多播表只存不过滤；`e1000e` 的寄存器差异未建模。
+
+112. **GitHub Pages 上的 c6os 与公网 wss 网关（本轮新增）**
+   - 问题：Pages 是 HTTPS 静态站，页面里的 wasm 可以跑，但（1）站点只发布
+     Linux 的 `firmware.bin`，`c6os.bin`/`c6os-sh.bin` 是本地构建产物，
+     Pages workflow 不带它们；（2）HTTPS 页面连 `ws://127.0.0.1:8787` 属于
+     混合内容，Chrome 等会拦，页面没法用本机网关。
+   - **Pages 发布 c6os 固件**：`.github/workflows/pages.yml` 的「组装站点」
+     先删掉 `web/` 里指向 `../build/` 的坏符号链接，然后按顺序找
+     `c6os.bin`/`c6os-sh.bin`：
+       1. release 的 `*-firmware.tar.gz` 里有就用（`tools/release.py`
+          现在会把本地 `build/c6os*.bin` 一起打进去）；
+       2. 没有就 `curl https://wss.ersunfu.cn/fw/<name>`；
+       3. 都失败就给 `::warning::`，该选项 404，但 Linux 固件不受影响。
+     这样 c6os 镜像在 Pages 上也是同源 URL，`fetchAsset()` 照常进
+     Cache Storage，不用跨域。
+   - **wss 网关拓扑**（深圳服务器 `sz.ersunfu.cn`，`wss.ersunfu.cn` 已解析
+     到同一 IP）：
+       - nginx 1.30 用现有 `*.ersunfu.cn` Let's Encrypt 通配符证书终止 TLS，
+         `/ws` 升级为 WebSocket 后反代到 `127.0.0.1:8801..8808`；HTTP 80
+         只做 301 和 ACME 目录。
+       - 每个端口一个 `build/sim --serve --port=…`，systemd 模板
+         `c6sim-gateway@.service` 拉起，`Restart=always`，`User=c6sim`，
+         `ProtectSystem=strict`/`ProtectHome=true`/`NoNewPrivileges`。
+         `--serve` 仍然一次只服务一个 WS（NAT 状态是一份），所以 upstream
+         用 `least_conn` + `max_conns=1` 把并发连接分散到空闲实例；默认 8
+         路并发，再多会排队/失败。
+       - `map $http_origin` 只允许 `https://c6lang.github.io`、`localhost`、
+         `127.0.0.1` 和无 Origin（CLI 测试）；`limit_conn` 每 IP 最多 2 条。
+         `/fw/` 以 `alias /opt/c6sim/fw/` 提供 c6os 镜像并加 CORS。
+       - 部署脚本 `tools/wss_gateway/deploy.sh` 幂等：本机
+         `./build.sh native` → scp `build/sim` 与 `build/c6os*.bin` →
+         建用户/目录 → 安装 systemd 模板 + nginx 配置 → 启动 8 实例 →
+         `nginx -t && reload` → 远端 `/health` 和固件 HEAD 自检。
+   - **页面默认值**：`web/app.js` 新增
+     `WSS_GATEWAY = 'wss://wss.ersunfu.cn/ws'`。`detectGateway()` 的
+     优先级：同源 `/__c6sim`（`--serve`）> `?gateway=…` > HTTPS 页面的
+     `WSS_GATEWAY` > 保留本地 `ws://127.0.0.1:8787`；`?gateway=off`
+     可显式关闭默认。`index.html` 的 `app.js?v=` 同步 bump 到 2.3，
+     避免 Pages 缓存旧前端。
+   - **验证**：
+       - `node tools/check_wss_gateway.js wss://wss.ersunfu.cn/ws`：7/7
+         （`/health`、`/fw/c6os-sh.bin` 21.8 MB、TLS+Upgrade、合成 SLIP
+         ICMP 的源/目的/id/seq）。
+       - `C6_WSS_URL=wss://wss.ersunfu.cn/ws node tests/wasm_c6os_net.js`：
+         用同一份 `web/sim.wasm` + `build/c6os-net.bin` 直连公网网关，
+         跑完 `net-iface-ok`…`net-ping-ext-ok`，实测约 2.16 亿条 guest
+         指令、网关 rx/tx=773/546 字节。这就是 Pages 页面在浏览器里的
+         完整网络链路（只差页面/固件 URL 本身）。
+       - `tests/wasm_c6os_net.js` 的 `C6_WSS_URL` 分支不再起本地
+         `ws_slip_proxy`，用于公网部署回归；不设时仍走本地代理。
+   - **限制/风险**：公网网关没有账号体系，Origin 白名单不是强认证；
+     8 路并发是进程池硬上限；`--serve` 的 HTTP 仍是短连接；网关开放了
+     宿主网络（NAT），生产用应加鉴权/配额/监控。c6os 的 busybox 全量
+     sweep 仍受 `~/rtos-c6` main 的既有 `#PF` 回归影响，和网关无关。

@@ -82,6 +82,11 @@ Source 选「GitHub Actions」，手动跑一次 `pages` workflow（之后每次
 `web/` 组装成站点，打开 <https://c6lang.github.io/x64simc6/> 即可。固件
 34 MB，首次加载后会存进 Cache Storage。
 
+Pages 站点的 c6os 固件（`c6os.bin` / `c6os-sh.bin`，各约 21 MB）同样在
+`_site` 里：workflow 优先用 release `firmware.tar.gz` 里带的，没有就从
+<https://wss.ersunfu.cn/fw/> 取（见 `tools/wss_gateway/`）。所以下拉框里
+的 c6os 选项在 Pages 上也能直接加载，不用先下载再选文件。
+
 想在**终端**里跑 wasm 版（而不是浏览器）：`node tools/wasm_tty.js`（默认
 `--wasm web/sim.wasm --fw build/firmware.bin`）。它和 native 一样切 raw、
 Ctrl-C 送 guest、Ctrl-] 退出，并自己应答 ash 的 `ESC[6n` 光标查询。
@@ -107,6 +112,26 @@ wasm 里没有宿主 socket；guest 的上网走“第二串口 + WebSocket 代�
 要看 native 的启动日志就直接 `./build/sim build/c6os.bin`（或
 `build/firmware.bin`），不要带 `--serve`。
 
+**GitHub Pages / 公网 HTTPS：wss 网关（深圳服务器）**
+
+HTTPS 页面连 `ws://127.0.0.1:8787` 属于混合内容，Chrome 等浏览器会拦；
+`web/app.js` 在 HTTPS 下默认把网关填成 `wss://wss.ersunfu.cn/ws`。这个
+网关跑在深圳服务器上：nginx 用 `*.ersunfu.cn` 通配符证书终止 TLS，
+把 `/ws` 反代到本机 8 个 `build/sim --serve` 实例（每个实例一次只服务
+一个 WebSocket，`max_conns=1` + `least_conn` 分散并发）。页面里的 c6os
+或 Linux guest 都走同一条 `sim_net_rx/tx ↔ WebSocket ↔ NAT` 链路。
+
+- 部署/配置文件：`tools/wss_gateway/`（`nginx.conf`、systemd 模板、
+  `deploy.sh`）；固件也在同一台机器的 `/fw/` 下。
+- 页面覆盖：`?gateway=wss://自己的网关/ws` 换地址，`?gateway=off`
+  保留手填的本地地址；同源 `--serve` 的自动探测优先级最高。
+- 冒烟测试：`node tools/check_wss_gateway.js wss://wss.ersunfu.cn/ws`
+  （TLS + Upgrade + SLIP ICMP + `/health` + 固件下载，7 项）。
+- 限制：公开网关没有账号认证，只靠 Origin 白名单
+  （`https://c6lang.github.io`、`localhost`）和每 IP 连接数限制；默认
+  8 个并发，超过会等/失败。要私用就把 `nginx.conf` 的 origin 改成自己的
+  域名，或只在本机 `--serve`。
+
 **或者：页面用别的静态服务器，网关单独跑**
 
 ```sh
@@ -119,10 +144,14 @@ guest 里照常 `ping 10.0.2.2`、`wget http://example.com/`，地址仍是
 10.0.2.15 / 10.0.2.2 / 10.0.2.3。链路是：
 
 ```
-wasm guest ttyS1(SLIP) <-> sim_net_rx/tx <-> WebSocket
+wasm guest ttyS1(SLIP) <-> sim_net_rx/tx <-> WebSocket（本地 ws:// 或公网 wss://）
   <-> build/sim --serve 里的 NAT（或 tools/ws_slip_proxy.js <-> build/sim --netshim）
   <-> 宿主 socket / 上游代理
 ```
+
+c6os 的 e1000 也复用这条链路：`src/e1000.c6` 把 IP 帧编成 COM2 SLIP，
+所以 Pages 上 c6os 的 ifconfig/ping/DNS 和 Linux guest 一样能过 wss 网关
+（DESIGN §111/§112）。
 
 浏览器不能直接连 hiddify 的 mixed 端口：页面只有 fetch/WebSocket，没有裸
 TCP，SOCKS5/HTTP CONNECT 是隧道协议，WS 的 Upgrade 握手它也不认；SLIP↔

@@ -1,0 +1,29 @@
+# /etc/systemd/system/c6sim-gateway@.service
+# 一个实例只服务一个 WebSocket；nginx upstream 用 max_conns=1 分派。
+[Unit]
+Description=c6sim wss gateway instance %i
+Documentation=https://github.com/c6lang/x64simc6
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=c6sim
+Group=c6sim
+WorkingDirectory=/opt/c6sim
+ExecStart=/opt/c6sim/bin/sim --serve --port=%i --web=/opt/c6sim/web
+Restart=always
+RestartSec=2
+
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/c6sim
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

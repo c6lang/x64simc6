@@ -257,9 +257,21 @@ def build_firmware(tag, out, ver, mode):
     stage = Path(tempfile.mkdtemp(prefix="rel-fw-"))
     try:
         shutil.copy2(fw, stage / "firmware.bin")
+        names = ["firmware.bin"]
+        # c6os 镜像（C6FW v2）不是 CI 现编的，本地 release 时如果 build/
+        # 里有就一起打包；Pages workflow 会优先用这里的，缺了再找深圳服务器。
+        for name in ("c6os.bin", "c6os-sh.bin"):
+            p = ROOT / "build" / name
+            if p.exists():
+                shutil.copy2(p, stage / name)
+                names.append(name)
+                log("固件 %s（%.1f MiB）" % (name, p.stat().st_size / 1048576))
+            else:
+                log("固件 %s 不存在，跳过（Pages 会尝试从网关服务器取）" % name)
         path = out / ("x64simc6-%s-firmware.tar.gz" % ver)
         with tarfile.open(path, "w:gz") as tf:
-            tf.add(str(stage / "firmware.bin"), arcname="firmware.bin")
+            for name in names:
+                tf.add(str(stage / name), arcname=name)
         return path
     finally:
         shutil.rmtree(stage, ignore_errors=True)

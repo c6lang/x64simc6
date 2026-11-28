@@ -11,6 +11,10 @@ const NET_TX = NET_RX + 65536;            // 252 MiB + 64 KiB：wasm -> 代理
 const FS_CAP = 1 << 20;
 const WASM_VER = '2.3';   // 换 wasm 时同步 bump：Cache Storage 按 URL 缓存
 const FW_VER = '4';       // 换内置固件（firmware.bin/c6os.bin）时 bump
+/* GitHub Pages 是 HTTPS，页面连 ws://127.0.0.1 会被混合内容策略拦；默认
+ * 走深圳服务器上 nginx(TLS) + build/sim --serve(NAT) 的 wss 网关。
+ * 可用 ?gateway=wss://… 覆盖；?gateway=off 保留本地手填地址。 */
+const WSS_GATEWAY = 'wss://wss.ersunfu.cn/ws';
 
 let wasm = null;
 let mem = null;
@@ -190,19 +194,39 @@ async function initWasm() {
 
 /* 页面由 build/sim --serve 提供时，/__c6sim 会回 {"gateway":1}：WS 网关
  * 和页面同源，直接把地址填好。普通静态服务器（python http.server、
- * GitHub Pages）没有这个端点，保持原来的手填方式。 */
+ * GitHub Pages）没有这个端点，就按下面顺序选：
+ *   ?gateway=wss://…  >  HTTPS 页面默认 WSS_GATEWAY > 保留本地手填地址。 */
 async function detectGateway() {
   try {
     const r = await fetch('__c6sim', { cache: 'no-store' });
-    if (!r.ok) return;
-    const cfg = await r.json();
-    if (!cfg || !cfg.gateway) return;
-    const ws = (location.protocol === 'https:' ? 'wss://' : 'ws://') +
-               location.host + (cfg.ws || '/ws');
-    if ($('proxyurl')) $('proxyurl').value = ws;
+    if (r.ok) {
+      const cfg = await r.json();
+      if (cfg && cfg.gateway) {
+        const ws = (location.protocol === 'https:' ? 'wss://' : 'ws://') +
+                   location.host + (cfg.ws || '/ws');
+        if ($('proxyurl')) $('proxyurl').value = ws;
+        if ($('netstatus'))
+          netstatus('本页由 build/sim --serve 提供：网关 ' + ws +
+                    '，点「连接」后 guest 可上网');
+        return;
+      }
+    }
+  } catch (e) { /* 没有同源网关，继续看默认值 */ }
+
+  const q = new URLSearchParams(location.search).get('gateway');
+  if (q === 'off') return;
+  if (q) {
+    if ($('proxyurl')) $('proxyurl').value = q;
     if ($('netstatus'))
-      netstatus('本页由 build/sim --serve 提供：网关 ' + ws + '，点「连接」后 guest 可上网');
-  } catch (e) { /* 没有网关端点：保持手填 */ }
+      netstatus('使用 ?gateway= 指定的网关 ' + q + '，点「连接」后 guest 可上网');
+    return;
+  }
+  if (location.protocol === 'https:' && WSS_GATEWAY) {
+    if ($('proxyurl')) $('proxyurl').value = WSS_GATEWAY;
+    if ($('netstatus'))
+      netstatus('HTTPS 页面默认用深圳 wss 网关 ' + WSS_GATEWAY +
+                '，点「连接」后 guest 可上网');
+  }
 }
 
 /* URL 与本地文件共用：把固件放进 FW_STAGE，再交给 sim_init。

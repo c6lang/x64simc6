@@ -15,6 +15,18 @@
   （`web/` + `sim.wasm` + `firmware.bin`），已部署
   <https://c6lang.github.io/x64simc6/>；`workflow_dispatch` 的 `site_ref`
   可指定站点源码 ref（默认最新 release tag，填 `master` 预览未发布改动）。
+  Pages 现在也发布 `c6os.bin` / `c6os-sh.bin`：release 的
+  `firmware.tar.gz` 里有就用，否则从 `https://wss.ersunfu.cn/fw/` 取，
+  下拉框里的 c6os 选项在 Pages 上可直接加载。
+- **公网 wss 网关（深圳服务器）**：nginx 用 `*.ersunfu.cn` 通配符证书终止
+  TLS，把 `wss://wss.ersunfu.cn/ws` 反代到 8 个 `build/sim --serve` 实例
+  （`max_conns=1` + `least_conn`）。HTTPS 页面默认用它，不再受
+  `ws://127.0.0.1` 混合内容限制；部署文件在 `tools/wss_gateway/`，
+  冒烟测试 `node tools/check_wss_gateway.js` 7/7。
+- **c6os 的 e1000**：`src/e1000.c6` 模拟 82540EM（PCI/MMIO/描述符环/ARP），
+  native 接 `net.c6` NAT、wasm 接 COM2 SLIP ↔ WebSocket；c6os 的
+  `x86-alpine-net` 镜像在 native 和 wasm（含公网 wss 网关）下
+  ifconfig/ping/网关/DNS/外网都通，见 DESIGN §111/§112。
 - **真终端跑 wasm**：`tools/wasm_tty.js`（raw、Ctrl-] 退出、自动应答/过滤
   `ESC[6n`），已在 pty 里验证登录 + `uname -m`。
 - **wasm 真上网（代理）**：第二串口 COM2 编进 wasm，导出

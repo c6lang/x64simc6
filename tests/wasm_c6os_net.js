@@ -52,13 +52,30 @@ function freePort() {
   }
   if (!fs.existsSync('web/sim.wasm')) throw new Error('缺少 web/sim.wasm（先 ./build.sh wasm）');
 
-  const PORT = await freePort();
-  const proxy = spawn('node', ['tools/ws_slip_proxy.js', '--port', String(PORT)],
-                      { stdio: ['ignore', 'ignore', 'pipe'] });
+  const px = process.env.C6_TEST_PROXY || '';
+  const dn = process.env.C6_TEST_DNS || '';
+  const direct = (process.env.C6_WSS_URL || '').trim();
+  let proxy = null;
   let proxyErr = '';
-  proxy.stderr.on('data', d => { proxyErr += d.toString(); });
-  for (let i = 0; i < 100 && !proxyErr.includes('listening'); i++) await sleep(100);
-  if (!proxyErr.includes('listening')) throw new Error('代理没起来: ' + proxyErr);
+  let wsUrl = direct;
+  if (direct) {
+    /* 直连公网 wss 网关（TLS + nginx + sim --serve），和 GitHub Pages 上
+     * 浏览器走的是同一条链路；不再起本地 ws_slip_proxy。 */
+    if (px || dn) console.log('[c6os-net] 直连模式下忽略 C6_TEST_PROXY/DNS');
+    console.log('[c6os-net] 直连网关 %s', direct);
+  } else {
+    const PORT = await freePort();
+    proxy = spawn('node', ['tools/ws_slip_proxy.js', '--port', String(PORT)],
+                  { stdio: ['ignore', 'ignore', 'pipe'] });
+    proxy.stderr.on('data', d => { proxyErr += d.toString(); });
+    for (let i = 0; i < 100 && !proxyErr.includes('listening'); i++) await sleep(100);
+    if (!proxyErr.includes('listening')) throw new Error('代理没起来: ' + proxyErr);
+    const qs = new URLSearchParams();
+    if (px) qs.set('proxy', px);
+    if (dn) qs.set('dns', dn);
+    wsUrl = 'ws://127.0.0.1:' + PORT + (qs.toString() ? '?' + qs.toString() : '');
+    if (px) console.log('[c6os-net] 上游代理 %s%s', px, dn ? '，DNS ' + dn : '');
+  }
 
   const w = (await WebAssembly.instantiate(
     await WebAssembly.compile(fs.readFileSync('web/sim.wasm')), {})).exports;
@@ -70,16 +87,13 @@ function freePort() {
     w.memory.grow(Math.ceil((need - w.memory.buffer.byteLength) / 65536));
   new Uint8Array(w.memory.buffer, STAGE, fw.length).set(fw);
 
-  const px = process.env.C6_TEST_PROXY || '';
-  const dn = process.env.C6_TEST_DNS || '';
-  const qs = new URLSearchParams();
-  if (px) qs.set('proxy', px);
-  if (dn) qs.set('dns', dn);
-  const wsUrl = 'ws://127.0.0.1:' + PORT + (qs.toString() ? '?' + qs.toString() : '');
   const ws = new WebSocket(wsUrl);
   ws.binaryType = 'arraybuffer';
-  if (px) console.log('[c6os-net] 上游代理 %s%s', px, dn ? '，DNS ' + dn : '');
-  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error('WebSocket 连接失败')); });
+  await new Promise((res, rej) => {
+    const t = setTimeout(() => rej(new Error('WebSocket 握手超时: ' + wsUrl)), 15000);
+    ws.onopen = () => { clearTimeout(t); res(); };
+    ws.onerror = () => { clearTimeout(t); rej(new Error('WebSocket 连接失败: ' + wsUrl)); };
+  });
   let rx = 0, tx = 0;
   ws.onmessage = (ev) => {
     const b = new Uint8Array(ev.data);
@@ -122,19 +136,19 @@ function freePort() {
     const done = () => marks.filter(m => text.includes(m)).length;
     if (!await runFor(180000, () => failed = /FAIL: alpine|HALT/.test(text) || text.includes('net-done'))) {
       throw new Error('c6os 网络验收没跑完（已过 ' + done() + '/' + marks.length +
-                      ' 项，代理 rx/tx=' + rx + '/' + tx + '）');
+                      ' 项，网关 rx/tx=' + rx + '/' + tx + '）');
     }
-    console.log('[c6os-net] insns=%d 代理 rx/tx=%d/%d', Number(w.sim_stat_insns()), rx, tx);
+    console.log('[c6os-net] insns=%d 网关 rx/tx=%d/%d', Number(w.sim_stat_insns()), rx, tx);
     for (const m of marks) {
       if (!text.includes(m)) throw new Error('缺少标记 ' + m);
     }
-    if (tx <= 0) throw new Error('wasm 没有向代理发出 SLIP 帧（e1000 TX 没接通）');
-    if (rx <= 0) throw new Error('代理没有回包（e1000 RX 没接通）');
-    if (px && !proxyErr.includes('--proxy=' + px))
+    if (tx <= 0) throw new Error('wasm 没有向网关发出 SLIP 帧（e1000 TX 没接通）');
+    if (rx <= 0) throw new Error('网关没有回包（e1000 RX 没接通）');
+    if (!direct && px && !proxyErr.includes('--proxy=' + px))
       throw new Error('netshim 没拿到 --proxy');
-    if (dn && !proxyErr.includes('--dns=' + dn))
+    if (!direct && dn && !proxyErr.includes('--dns=' + dn))
       throw new Error('netshim 没拿到 --dns');
-    console.log('WASM C6OS E1000 NET OK（代理 rx/tx=%d/%d 字节）', rx, tx);
+    console.log('WASM C6OS E1000 NET OK（网关 rx/tx=%d/%d 字节）', rx, tx);
   } catch (e) {
     failed = true;
     const tail = text.split('\n').filter(Boolean).slice(-12).join('\n');
@@ -144,6 +158,6 @@ function freePort() {
   } finally {
     clearInterval(pump);
     try { ws.close(); } catch (e) {}
-    proxy.kill();
+    if (proxy) proxy.kill();
   }
 })().catch(e => { console.error('WASM C6OS E1000 NET FAILED:', e.message); process.exit(1); });

@@ -400,4 +400,14 @@
 - [x] `tests/serve_e2e.js` 10 项（HTTP/101/拆帧 SLIP ping）；
       `browser_e2e` 验证自动填 WS 并连接
 - [x] 文档：DESIGN §110、README「两种跑法」
-- [ ] 后续（未做）：--serve 的 wss/TLS、多客户端并发、HTTP keep-alive
+- [x] wss/TLS：不改进 C 的 socket 层，深圳服务器用 nginx 终止 TLS
+      （`*.ersunfu.cn` 通配符证书）反代 `/ws`，见 `tools/wss_gateway/`
+- [x] 多客户端：8 个 `--serve` 进程（8801..8808）+ nginx
+      `max_conns=1`/`least_conn`；每个进程仍是单 WS，超过 8 个排队
+- [x] Pages：`pages.yml` 把 c6os*.bin 放进 `_site`（release 或
+      `https://wss.ersunfu.cn/fw/`），HTTPS 页面默认 wss 网关
+- [x] 验证：`tools/check_wss_gateway.js` 7/7；
+      `C6_WSS_URL=wss://wss.ersunfu.cn/ws node tests/wasm_c6os_net.js`
+      直连公网网关全绿
+- [ ] 后续（未做）：网关账号/令牌鉴权、HTTP keep-alive、单进程多 WS
+      （现在靠进程池）、wss 网关的独立监控告警

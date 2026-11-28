@@ -28,10 +28,10 @@
     <label>请求 URL（测试和 guest 网络桥）<input id="neturl" placeholder="https://example.com/"></label>
     <button id="netfetch">fetch 并注入 __net/last</button>
     <h2 style="margin-top:14px">网络代理（wasm 真上网，可选）</h2>
-    <p class="hint">桥接网关 = 浏览器连本机的 ws_slip_proxy.js（一般不用改）；
-      上游代理 = 网关/NAT 从哪出网，留空直连。</p>
+    <p class="hint">桥接网关 = 浏览器连 wss://wss.ersunfu.cn/ws（GitHub Pages 默认）；
+      本地可用 build/sim --serve 自动填同源地址。上游代理 = 网关/NAT 从哪出网。</p>
     <details>
-      <summary>高级：桥接网关地址（默认 ws://127.0.0.1:8787）</summary>
+      <summary>高级：桥接网关地址（本地默认 ws://127.0.0.1:8787）</summary>
       <label>WebSocket 网关 <input id="proxyurl" value="ws://127.0.0.1:8787"></label>
     </details>
     <label>上游代理（可选：HTTP/SOCKS5/SOCKS4，留空=直连）<input id="upproxy" placeholder="http://127.0.0.1:2334"></label>
@@ -40,7 +40,7 @@
       <button id="netconnect">连接</button>
       <button id="netdisconnect">断开</button>
     </div>
-    <p id="netstatus">未连接（可选：只有 guest 要上外网才需要；本机先跑 node tools/ws_slip_proxy.js）</p>
+    <p id="netstatus">未连接（可选：只有 guest 要上外网才需要；GitHub Pages 会自动填深圳 wss 网关，本机可跑 build/sim --serve）</p>
     <div class="row">
       <button id="clearcache">清空缓存并重载</button>
     </div>
@@ -63,6 +63,6 @@
   </section>
 </main>
 <script src="vendor/xterm.js"></script>
-<script src="app.js?v=2.2"></script>
+<script src="app.js?v=2.3"></script>
 </body>
 </html>
