@@ -2648,6 +2648,23 @@ int   sim_hostfs_get(const char *name, u8 *dst, u32 cap);
          `github-pages` environment 允许 `v*` tag（已加
          `deployment-branch-policies`；也可手动 `workflow_dispatch`
          `site_ref=master` 部署）。
+   - **限速/连接数**：nginx 的 `limit_rate` / `proxy_limit_rate` 走的是
+     普通响应/上游读路径，WebSocket Upgrade 后由
+     `ngx_http_upstream_process_upgraded()` 直接 `recv`/`send`，不经过
+     限速过滤器，所以限速必须做在网关进程里。`src/wsgate.c6` 新增
+     `--rate=BPS`：每连接上下行各一个 token 桶（突发 16 KiB），
+     `wsgate_out()` 把下行帧排进 256 KiB 环、`ws_flush()` 按 token 发；
+     `ws_pump()` 按上行 token 限制每次 `recv` 的字节数，token 为 0 时
+     暂不把 WS fd 放进 `poll`，避免空转。深圳进程池用
+     `--rate=51200`（50 KiB/s/方向）；本机 `--serve` 默认 0（不限）。
+     `limit_conn c6_ws_per_ip 2` 仍是 nginx 限制每个 IP 最多 2 条，
+     超出的握手直接 503。按连接计费，单 IP 两连接峰值约 100 KiB/s；
+     不是按 IP 共享 50 KiB/s。固件 `/fw/` 不限速（21 MB 的 c6os
+     镜像要走它）。
+   - **限速验证**：`node tests/wss_rate.js`（已加入 `./build.sh test`）
+     用合成 TCP guest 从 127.0.0.1 下载 512 KiB、再上传 256 KiB，实测
+     下行 51.2 KiB/s、上行 51.1 KiB/s，并检查 `--rate=51200` 日志；
+     公网侧用 3 条 WS 实测第 3 条握手失败、关掉一条后新连接成功。
    - **限制/风险**：公网网关没有账号体系，Origin 白名单不是强认证；
      8 路并发是进程池硬上限；`--serve` 的 HTTP 仍是短连接；网关开放了
      宿主网络（NAT），生产用应加鉴权/配额/监控。c6os 的 busybox 全量

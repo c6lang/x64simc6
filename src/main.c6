@@ -512,6 +512,7 @@ int main(int argc, char **argv)
     int netshim = 0;
     int serve = 0;
     int serve_port = 8787;
+    u64 serve_rate = 0;
     const char *serve_web = "web";
     const char *proxy = 0;
     const char *dnsspec = 0;
@@ -575,6 +576,8 @@ int main(int argc, char **argv)
             serve_port = (int)parse_u64(argv[a] + 7);
         else if (strncmp(argv[a], "--web=", 6) == 0)
             serve_web = argv[a] + 6;
+        else if (strncmp(argv[a], "--rate=", 7) == 0)
+            serve_rate = parse_u64(argv[a] + 7);
         else if (strncmp(argv[a], "--proxy=", 8) == 0)
             proxy = argv[a] + 8;
         else if (strncmp(argv[a], "--dns=", 6) == 0)
@@ -604,7 +607,7 @@ int main(int argc, char **argv)
         if (path != 0)
             fprintf(stderr, "[c6sim] --serve 不引导固件 %s：guest 在浏览器里启动"
                             "（要 native 引导就去掉 --serve）\n", path);
-        return wsgate_run(serve_port, serve_web);
+        return wsgate_run(serve_port, serve_web, (u32)serve_rate);
     }
     if (netshim)
         return net_shim_mode();
@@ -613,7 +616,8 @@ int main(int argc, char **argv)
     if (path == 0) {
         printf("usage: %s [--cmdline=...] [--netshim] [--proxy=URL] [--dns=IP[:PORT]]"
                " firmware.bin\n"
-               "       %s --serve [--port=8787] [--web=web]（HTTP+WebSocket+NAT，不需要 Node）\n",
+               "       %s --serve [--port=8787] [--web=web] [--rate=51200]"
+               "（HTTP+WebSocket+NAT，不需要 Node）\n",
                argv[0], argv[0]);
         return 4;
     }

@@ -206,6 +206,8 @@ test_all() {
     echo "test: netshim upstream proxy OK"
     node tests/serve_e2e.js
     echo "test: --serve HTTP+WebSocket+SLIP OK"
+    node tests/wss_rate.js
+    echo "test: --serve 50 KiB/s rate limit OK"
     wasm
     node tests/wasm_smoke.js web/sim.wasm build/hello64.bin
 }

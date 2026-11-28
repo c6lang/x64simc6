@@ -414,5 +414,11 @@
       wss、到 `/ #`，`ping -c1 10.0.2.2` 0% loss
 - [x] `github-pages` environment 加 `v*` tag 分支策略，release 触发
       的 Pages 部署不再被拦
+- [x] wss 限速：每条连接上下行各 50 KiB/s（`src/wsgate.c6` 的
+      `--rate=51200` 令牌桶；nginx 的 limit_rate 对 Upgrade 后无效），
+      每 IP 最多 2 条（`limit_conn`，超出 503）；`/fw/` 固件下载
+      不限速；`tests/wss_rate.js` 实测上下行各约 51 KiB/s，已进
+      `./build.sh test`
 - [ ] 后续（未做）：网关账号/令牌鉴权、HTTP keep-alive、单进程多 WS
-      （现在靠进程池）、wss 网关的独立监控告警
+      （现在靠进程池）、按 IP 共享总带宽（现在 50 KiB/s 是按连接）、
+      wss 网关的独立监控告警

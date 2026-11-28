@@ -105,7 +105,8 @@ wasm 里没有宿主 socket；guest 的上网走“第二串口 + WebSocket 代�
 
 `--serve` 把 `web/` 当静态站，并在同一端口接 `/ws`；页面通过
 `/__c6sim` 探测到网关后会自动把「网络代理」地址填成同源 `ws://…/ws`，
-点「连接」「加载固件」「启动」即可。
+点「连接」「加载固件」「启动」即可。`--rate=51200` 给每条 WS 连接
+上下行各限 50 KiB/s（0/不写=不限，本机默认不限；深圳网关用这个值）。
 
 注意 `--serve` 本身**不引导 guest**：guest 仍然是页面里的 wasm，串口输出
 在页面终端（xterm），跑 `--serve` 的宿主终端只打印网关事件（WS 连接/断开）。
@@ -128,9 +129,11 @@ HTTPS 页面连 `ws://127.0.0.1:8787` 属于混合内容，Chrome 等浏览器�
 - 冒烟测试：`node tools/check_wss_gateway.js wss://wss.ersunfu.cn/ws`
   （TLS + Upgrade + SLIP ICMP + `/health` + 固件下载，7 项）。
 - 限制：公开网关没有账号认证，只靠 Origin 白名单
-  （`https://c6lang.github.io`、`localhost`）和每 IP 连接数限制；默认
-  8 个并发，超过会等/失败。要私用就把 `nginx.conf` 的 origin 改成自己的
-  域名，或只在本机 `--serve`。
+  （`https://c6lang.github.io`、`localhost`）；每条 WebSocket 上下行
+  各限 **50 KiB/s**，每个 IP 最多 **2 条**（所以单 IP 峰值约
+  100 KiB/s），进程池默认 8 个并发。超限的握手会被 nginx 拒绝。
+  要私用就把 `nginx.conf` 的 origin 改成自己的域名，或只在本机
+  `--serve`。
 
 **或者：页面用别的静态服务器，网关单独跑**
 

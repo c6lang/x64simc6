@@ -23,6 +23,9 @@
   （`max_conns=1` + `least_conn`）。HTTPS 页面默认用它，不再受
   `ws://127.0.0.1` 混合内容限制；部署文件在 `tools/wss_gateway/`，
   冒烟测试 `node tools/check_wss_gateway.js` 7/7。
+  每条连接上下行各限 50 KiB/s（wsgate `--rate=51200` 令牌桶，nginx
+  `limit_rate` 对 Upgrade 后不生效），每个 IP 最多 2 条
+  （nginx `limit_conn`）；`tests/wss_rate.js` 实测 51/51 KiB/s。
 - **c6os 的 e1000**：`src/e1000.c6` 模拟 82540EM（PCI/MMIO/描述符环/ARP），
   native 接 `net.c6` NAT、wasm 接 COM2 SLIP ↔ WebSocket；c6os 的
   `x86-alpine-net` 镜像在 native 和 wasm（含公网 wss 网关）下

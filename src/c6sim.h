@@ -255,7 +255,7 @@ extern int g_net_shim;
 /* --serve：HTTP + WebSocket 网关（src/wsgate.c6），不再需要 Node */
 extern int g_wsgate_on;
 void wsgate_out(const u8 *buf, u32 n);
-int wsgate_run(int port, const char *web);
+int wsgate_run(int port, const char *web, u32 rate_bps);
 #endif
 u64 boot_probe(void);
 int machine_boot_staged(u8 *base, u32 koff, u32 klen,

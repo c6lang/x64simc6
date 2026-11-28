@@ -57,7 +57,15 @@ C6_WSS_URL=wss://wss.ersunfu.cn/ws node tests/wasm_c6os_net.js
 
 - 公开网关**没有账号鉴权**，只靠 `Origin` 白名单
   （`https://c6lang.github.io`、`localhost`、`127.0.0.1`、无 Origin 的
-  CLI 测试）+ 每 IP 2 条连接限制；它不是匿名代理，但也不适合大规模公开。
+  CLI 测试）；它不是匿名代理，但也不适合大规模公开。
+- **限速**：每条 WS 连接上下行各 50 KiB/s，由
+  `c6sim-gateway@.service` 的 `--rate=51200` 在 SLIP 双向做令牌桶
+  （nginx 的 `limit_rate`/`proxy_limit_rate` 对 Upgrade 后的 WS 数据
+  不生效，所以不在 nginx 层做）。
+  **每个 IP 最多 2 条**（nginx `limit_conn c6_ws_per_ip 2`，超出的
+  握手 503），所以单 IP 实际峰值约 100 KiB/s。注意这是按连接限速，
+  不是按 IP 共享 50 KiB/s；要改成单 IP 总额就调低 `--rate` 或加更
+  复杂的限流。
 - 8 个 `--serve` 实例 = 最多 8 个并发 WS；每个实例仍然一次只服务一个
   页面（NAT 状态只有一份），第 9 个会排队/失败。
 - nginx 只绑 443/80，`sim --serve` 只绑 127.0.0.1；不要把 8801..8808

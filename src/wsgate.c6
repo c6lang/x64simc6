@@ -33,6 +33,8 @@ extern int open(const char *path, int flags, int mode);
 extern long read(int fd, void *buf, unsigned long n);
 extern long write(int fd, const void *buf, unsigned long n);
 extern long lseek(int fd, long off, int whence);
+struct ws_ts { long tv_sec; long tv_nsec; };
+extern int clock_gettime(int clk, struct ws_ts *ts);
 
 struct ws_sa {
     unsigned short sa_family;
@@ -51,6 +53,8 @@ struct ws_pollfd { int fd; short events; short revents; };
 #define WS_REQ_MAX       16384u
 #define WS_RX_MAX        131072u
 #define WS_FILE_MAX      (48u << 20)
+#define WS_RATE_BURST    (16u * 1024u)     /* 限速令牌桶的突发量 */
+#define WS_OUT_MAX       (256u * 1024u)    /* 下行排队的上限（2 的幂） */
 
 /* 本文件唯一对外状态：dev.c6 的 serial2_feed 看到它为 1 就把 SLIP 帧交给
  * wsgate_out()，而不是写 stdout。 */
@@ -64,6 +68,17 @@ static u8 g_ws_rx[WS_RX_MAX];
 static u8 g_filebuf[65536];
 static char g_req[WS_REQ_MAX];
 static char g_path[512];
+
+/* --serve 的每连接限速（字节/秒，0 = 不限）。WS 数据会绕过 nginx 的
+ * limit_rate，所以上下行都在这里用令牌桶做；本机 --serve 默认不限，
+ * 深圳网关用 --rate=51200。 */
+static u32 g_ws_rate_bps = 0;
+static u32 g_ws_rate_dn = 0;              /* 下行剩余 token（字节） */
+static u32 g_ws_rate_up = 0;              /* 上行剩余 token */
+static u64 g_ws_rate_ms = 0;
+static u8 g_ws_out[WS_OUT_MAX];
+static u32 g_ws_out_head = 0;
+static u32 g_ws_out_tail = 0;
 
 /* ---------------- 小工具（不依赖 string.h） ---------------- */
 
@@ -374,6 +389,58 @@ static int ws_read_request(int fd, char *buf, u32 cap)
 
 #define WS_GUID "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
+#define WS_CLOCK_MONO 1
+
+static u64 ws_now_ms(void)
+{
+    struct ws_ts ts = {0};
+    ts.tv_sec = 0;
+    ts.tv_nsec = 0;
+    if (clock_gettime(WS_CLOCK_MONO, &ts) != 0) return 0;
+    return (u64)ts.tv_sec * 1000ull + (u64)(ts.tv_nsec / 1000000L);
+}
+
+static void ws_rate_reset(void)
+{
+    g_ws_rate_dn = WS_RATE_BURST;
+    g_ws_rate_up = WS_RATE_BURST;
+    g_ws_rate_ms = ws_now_ms();
+}
+
+/* 令牌桶按毫秒补充，上限 WS_RATE_BURST：既能跑满 50 KiB/s，又允许
+ * 小包（ping/DNS）一次发完，不会每个包都等一个 tick。 */
+static void ws_rate_refill(void)
+{
+    u64 now = 0;
+    u64 add = 0;
+    u32 dt = 0;
+
+    if (g_ws_fd < 0 || g_ws_rate_bps == 0u) return;
+    now = ws_now_ms();
+    if (now <= g_ws_rate_ms) { g_ws_rate_ms = now; return; }
+    dt = (u32)(now - g_ws_rate_ms);
+    g_ws_rate_ms = now;
+    add = (u64)dt * (u64)g_ws_rate_bps / 1000u;
+    if (add == 0u) return;
+    if (add >= (u64)WS_RATE_BURST) {
+        g_ws_rate_dn = WS_RATE_BURST;
+        g_ws_rate_up = WS_RATE_BURST;
+        return;
+    }
+    if (g_ws_rate_dn < WS_RATE_BURST) {
+        if (add >= (u64)(WS_RATE_BURST - g_ws_rate_dn))
+            g_ws_rate_dn = WS_RATE_BURST;
+        else
+            g_ws_rate_dn += (u32)add;
+    }
+    if (g_ws_rate_up < WS_RATE_BURST) {
+        if (add >= (u64)(WS_RATE_BURST - g_ws_rate_up))
+            g_ws_rate_up = WS_RATE_BURST;
+        else
+            g_ws_rate_up += (u32)add;
+    }
+}
+
 static void ws_close(void)
 {
     if (g_ws_fd >= 0) {
@@ -382,13 +449,21 @@ static void ws_close(void)
     }
     g_ws_fd = -1;
     g_ws_rx_n = 0;
+    g_ws_out_head = 0;
+    g_ws_out_tail = 0;
+    g_ws_rate_dn = 0;
+    g_ws_rate_up = 0;
 }
 
-static int ws_send_op(u8 op, const u8 *p, u32 n)
+/* 所有下行帧（数据、pong）都排进同一个环，保证不会把控制帧插进一个
+ * 还没发完的数据帧中间；ws_flush() 再按 token 往外发。 */
+static int ws_queue_frame(u8 op, const u8 *p, u32 n)
 {
     u8 h[10] = {0};
     u32 hn = 0;
-    if (g_ws_fd < 0) return -1;
+    u32 i = 0;
+
+    if (g_ws_fd < 0 || n > WS_OUT_MAX) return -1;
     h[0] = (u8)(0x80u | op);
     if (n < 126u) {
         h[1] = (u8)n;
@@ -405,17 +480,52 @@ static int ws_send_op(u8 op, const u8 *p, u32 n)
         h[8] = (u8)(n >> 8);   h[9] = (u8)n;
         hn = 10;
     }
-    if (send(g_ws_fd, h, hn, WS_MSG_NOSIGNAL) != (long)hn) return -1;
-    if (n > 0 && send(g_ws_fd, p, n, WS_MSG_NOSIGNAL) != (long)n) return -1;
+    if ((WS_OUT_MAX - (g_ws_out_head - g_ws_out_tail)) < hn + n)
+        return -1;
+    for (i = 0; i < hn; i++) {
+        g_ws_out[g_ws_out_head & (WS_OUT_MAX - 1u)] = h[i];
+        g_ws_out_head = g_ws_out_head + 1u;
+    }
+    for (i = 0; i < n; i++) {
+        g_ws_out[g_ws_out_head & (WS_OUT_MAX - 1u)] = p[i];
+        g_ws_out_head = g_ws_out_head + 1u;
+    }
     return 0;
+}
+
+static void ws_flush(void)
+{
+    u32 avail = 0;
+    u32 room = 0;
+    long r = 0;
+
+    if (g_ws_fd < 0) return;
+    ws_rate_refill();
+    for (;;) {
+        avail = g_ws_out_head - g_ws_out_tail;
+        if (avail == 0u) break;
+        if (g_ws_rate_bps != 0u) {
+            if (g_ws_rate_dn == 0u) break;
+            if (avail > g_ws_rate_dn) avail = g_ws_rate_dn;
+        }
+        room = WS_OUT_MAX - (g_ws_out_tail & (WS_OUT_MAX - 1u));
+        if (avail > room) avail = room;
+        r = send(g_ws_fd, g_ws_out + (g_ws_out_tail & (WS_OUT_MAX - 1u)),
+                 avail, WS_MSG_NOSIGNAL);
+        if (r <= 0) { ws_close(); return; }
+        g_ws_out_tail = g_ws_out_tail + (u32)r;
+        if (g_ws_rate_bps != 0u) g_ws_rate_dn -= (u32)r;
+        if ((u32)r < avail) break;
+    }
 }
 
 /* dev.c6 的 serial2_feed 在 --serve 下把 SLIP 帧送到这里。 */
 void wsgate_out(const u8 *buf, u32 n)
 {
     if (g_ws_fd < 0) return;      /* 页面还没连：NAT 回包丢弃，guest 会重试 */
-    if (ws_send_op(0x2, buf, n) != 0)
-        ws_close();
+    if (ws_queue_frame(0x2, buf, n) != 0) {
+        /* 下行队列满：丢这一帧，让 guest 的 TCP 重传，不要断连接。 */
+    }
 }
 
 /* 解析 g_ws_rx 里的完整帧；opcode 0x1/0x2/0x0 的负载按字节喂 slip_rx_byte。 */
@@ -463,7 +573,7 @@ static void ws_frames(void)
             ws_close();
             return;
         } else if (op == 0x9u) {          /* ping */
-            ws_send_op(0xau, p, len);
+            ws_queue_frame(0xau, p, len);
         } else if (op == 0x1u || op == 0x2u || op == 0x0u) {
             for (i = 0; i < len; i++)
                 slip_rx_byte((u32)p[i]);
@@ -480,10 +590,19 @@ static void ws_frames(void)
 static void ws_pump(void)
 {
     long r = 0;
+    u32 want = 0;
+
     if (g_ws_fd < 0) return;
     if (g_ws_rx_n >= WS_RX_MAX) { ws_close(); return; }
-    r = recv(g_ws_fd, g_ws_rx + g_ws_rx_n, WS_RX_MAX - g_ws_rx_n, 0);
+    ws_rate_refill();
+    want = WS_RX_MAX - g_ws_rx_n;
+    if (g_ws_rate_bps != 0u) {
+        if (g_ws_rate_up == 0u) return;      /* 上行 token 用完，先不读 */
+        if (want > g_ws_rate_up) want = g_ws_rate_up;
+    }
+    r = recv(g_ws_fd, g_ws_rx + g_ws_rx_n, want, 0);
     if (r <= 0) { ws_close(); return; }
+    if (g_ws_rate_bps != 0u) g_ws_rate_up -= (u32)r;
     g_ws_rx_n += (u32)r;
     ws_frames();
 }
@@ -523,6 +642,9 @@ static int ws_handshake(int fd, char *req)
     if (ws_write_all(fd, h, o) != 0) return 0;
     g_ws_fd = fd;
     g_ws_rx_n = 0;
+    g_ws_out_head = 0;
+    g_ws_out_tail = 0;
+    ws_rate_reset();
     fprintf(stderr, "[c6sim] --serve: WebSocket 已连接（/ws）\n");
     return 1;
 }
@@ -590,7 +712,7 @@ static void ws_http(int fd)
     close(fd);
 }
 
-int wsgate_run(int port, const char *web)
+int wsgate_run(int port, const char *web, u32 rate_bps)
 {
     int lfd = 0;
     int one = 1;
@@ -598,6 +720,7 @@ int wsgate_run(int port, const char *web)
     u32 i = 0;
 
     g_web_root = (web != (const char *)0) ? web : "web";
+    g_ws_rate_bps = rate_bps;
     lfd = socket(WS_AF_INET, WS_SOCK_STREAM, 0);
     if (lfd < 0) {
         fprintf(stderr, "[c6sim] --serve: socket() 失败\n");
@@ -624,6 +747,9 @@ int wsgate_run(int port, const char *web)
     g_wsgate_on = 1;
     net_reset();
     fprintf(stderr, "[c6sim] --serve: http://127.0.0.1:%d/ （HTTP + WebSocket + NAT，不需要 Node）\n", port);
+    if (rate_bps != 0u)
+        fprintf(stderr, "[c6sim] --serve: 每连接限速 %u B/s（上下行各一份 token）\n",
+                (unsigned)rate_bps);
     fprintf(stderr, "[c6sim] guest 在浏览器里跑，本终端只显示网关事件（页面里点「加载固件」「启动」）\n");
 
     for (;;) {
@@ -631,10 +757,14 @@ int wsgate_run(int port, const char *web)
         int nf = 1;
         int r = 0;
 
+        ws_flush();
         p[0].fd = lfd;
         p[0].events = WS_POLLIN;
         p[0].revents = 0;
-        if (g_ws_fd >= 0) {
+        /* 上行 token 用完时不要把 WS fd 放进 poll：否则 socket 一直可读
+         * 会空转；等 1ms 的 poll 超时，ws_flush 里的 refill 补 token。 */
+        if (g_ws_fd >= 0 &&
+            (g_ws_rate_bps == 0u || g_ws_rate_up > 0u)) {
             p[1].fd = g_ws_fd;
             p[1].events = WS_POLLIN;
             p[1].revents = 0;
@@ -650,6 +780,7 @@ int wsgate_run(int port, const char *web)
                 ws_pump();
         }
         net_tick();
+        ws_flush();
     }
     return 0;
 }

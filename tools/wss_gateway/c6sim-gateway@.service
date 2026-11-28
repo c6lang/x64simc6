@@ -11,7 +11,9 @@ Type=simple
 User=c6sim
 Group=c6sim
 WorkingDirectory=/opt/c6sim
-ExecStart=/opt/c6sim/bin/sim --serve --port=%i --web=/opt/c6sim/web
+# 每条 WebSocket 上下行各 50 KiB/s（WS 数据绕过 nginx limit_rate，
+# 由 sim 的 --rate 在 SLIP 双向做令牌桶）。
+ExecStart=/opt/c6sim/bin/sim --serve --port=%i --web=/opt/c6sim/web --rate=51200
 Restart=always
 RestartSec=2
 
