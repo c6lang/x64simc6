@@ -409,5 +409,10 @@
 - [x] 验证：`tools/check_wss_gateway.js` 7/7；
       `C6_WSS_URL=wss://wss.ersunfu.cn/ws node tests/wasm_c6os_net.js`
       直连公网网关全绿
+- [x] 线上 Pages：v1.4 发布后 headless Chromium 打开
+      <https://c6lang.github.io/x64simc6/>，加载 c6os-sh.bin、连
+      wss、到 `/ #`，`ping -c1 10.0.2.2` 0% loss
+- [x] `github-pages` environment 加 `v*` tag 分支策略，release 触发
+      的 Pages 部署不再被拦
 - [ ] 后续（未做）：网关账号/令牌鉴权、HTTP keep-alive、单进程多 WS
       （现在靠进程池）、wss 网关的独立监控告警

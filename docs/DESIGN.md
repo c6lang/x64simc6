@@ -2635,6 +2635,19 @@ int   sim_hostfs_get(const char *name, u8 *dst, u32 cap);
          完整网络链路（只差页面/固件 URL 本身）。
        - `tests/wasm_c6os_net.js` 的 `C6_WSS_URL` 分支不再起本地
          `ws_slip_proxy`，用于公网部署回归；不设时仍走本地代理。
+       - **线上 Pages 实测**（v1.4 发布后，headless Chromium 走真实
+         HTTPS+CDP）：打开 <https://c6lang.github.io/x64simc6/>，页面自动
+         把网关填成 `wss://wss.ersunfu.cn/ws`；选 `c6os-sh.bin`（20.8 MiB）
+         加载，点「连接」显示已连接，点「启动」到 `/ #` 提示符（串口有
+         `net: eth0 10.0.2.15/24`）；从页面注入
+         `ping -c1 10.0.2.2`，收到 `64 bytes from 10.0.2.2`、
+         `1 packets received, 0% packet loss`。Linux 固件与 c6os 共用
+         同一个 wss 网关。
+       - v1.4 release 的 `firmware.tar.gz` 带 `firmware.bin` +
+         `c6os.bin` + `c6os-sh.bin`；Pages 的 release 触发部署需要
+         `github-pages` environment 允许 `v*` tag（已加
+         `deployment-branch-policies`；也可手动 `workflow_dispatch`
+         `site_ref=master` 部署）。
    - **限制/风险**：公网网关没有账号体系，Origin 白名单不是强认证；
      8 路并发是进程池硬上限；`--serve` 的 HTTP 仍是短连接；网关开放了
      宿主网络（NAT），生产用应加鉴权/配额/监控。c6os 的 busybox 全量
